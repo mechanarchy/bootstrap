@@ -1,0 +1,164 @@
+#!/usr/bin/env bash
+#
+# Public bootstrap entry point. Gets dotfiles onto a bare machine.
+#
+#   curl -fsSL https://raw.githubusercontent.com/mechanarchy/bootstrap/main/dotfiles-bootstrap | bash
+#
+# This file is PUBLIC. It must never contain secrets, tokens, or internal
+# hostnames. Everything host-specific lives in the private dotfiles repo,
+# which this script clones after authenticating to GitHub.
+#
+# Deliberately the only copy of this script: it is not tracked in the dotfiles
+# repo, so there is nothing to drift out of sync with.
+#
+set -euo pipefail
+
+DOTFILES_REPO="${DOTFILES_REPO:-mechanarchy/dotfiles}"
+DOTFILES_DIR="$HOME/.dotfiles"
+
+# ---------------------------------------------------------------------------
+# OS detection
+# To add a new distro: extend detect_distro_family and the pkg_install case.
+# ---------------------------------------------------------------------------
+
+detect_distro_family() {
+    case "$(uname -s)" in
+        Darwin) echo "macos"; return ;;
+    esac
+    if [[ -f /etc/os-release ]]; then
+        # shellcheck source=/dev/null
+        . /etc/os-release
+        case "$ID" in
+            arch|manjaro|endeavouros|garuda) echo "arch"   ;;
+            debian|ubuntu|pop|linuxmint)     echo "debian" ;;
+            fedora|rhel|centos|rocky)        echo "rpm"    ;;
+            *)                               echo "unknown" ;;
+        esac
+    else
+        echo "unknown"
+    fi
+}
+
+DISTRO="$(detect_distro_family)"
+
+pkg_install() {
+    echo "  Installing: $*" >&2
+    case "$DISTRO" in
+        arch)   sudo pacman -S --needed --noconfirm "$@" ;;
+        debian) sudo apt-get update -qq && sudo apt-get install -y "$@" ;;
+        rpm)    sudo dnf install -y "$@" ;;
+        macos)
+            command -v brew >/dev/null 2>&1 \
+                || { echo "Install Homebrew first: https://brew.sh" >&2; exit 1; }
+            brew install "$@"
+            ;;
+        *) echo "  Unsupported distro — install manually: $*" >&2; return 1 ;;
+    esac
+}
+
+die() { echo "ERROR: $*" >&2; exit 1; }
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+echo "###"
+echo "### Dotfiles bootstrap  (distro: $DISTRO)"
+echo "###"
+
+[[ "$DISTRO" == "unknown" ]] && die "Could not detect distro. Install git and github-cli manually, then re-run."
+
+echo ""
+echo "Installing prerequisites..."
+case "$DISTRO" in
+    arch)   pkg_install curl git wget nano github-cli ;;
+    debian) pkg_install curl git wget nano gh ;;
+    rpm)    pkg_install curl git wget nano gh ;;
+    macos)  pkg_install git wget gh ;;
+esac
+
+# ---------------------------------------------------------------------------
+# Authenticate to GitHub
+#
+# The dotfiles repo is private, so a credential is required. `gh auth login`
+# uses a device code flow — no token to copy onto a machine that has no
+# password manager set up yet. It also installs a git credential helper, so
+# the clone below needs no further handling.
+# ---------------------------------------------------------------------------
+
+if gh auth status >/dev/null 2>&1; then
+    echo ""
+    echo "GitHub: already authenticated."
+else
+    echo ""
+    echo "GitHub authentication required (repo $DOTFILES_REPO is private)."
+    echo "A device code will be shown — open the URL and enter it."
+    echo ""
+    gh auth login --hostname github.com --git-protocol https --web \
+        || die "GitHub authentication failed. Re-run, or set up ~/.ssh keys and clone manually."
+fi
+
+gh auth setup-git >/dev/null 2>&1 || true
+
+# ---------------------------------------------------------------------------
+# Clone and check out
+# ---------------------------------------------------------------------------
+
+if [[ -d "$DOTFILES_DIR" ]]; then
+    echo ""
+    echo "$DOTFILES_DIR already exists — skipping clone."
+else
+    echo ""
+    echo "Cloning $DOTFILES_REPO (bare) to $DOTFILES_DIR..."
+    gh repo clone "$DOTFILES_REPO" "$DOTFILES_DIR" -- --bare \
+        || die "Clone failed."
+fi
+
+dotfiles() { /usr/bin/git --git-dir="$DOTFILES_DIR/" --work-tree="$HOME" "$@"; }
+
+dotfiles config --local status.showUntrackedFiles no
+
+echo ""
+echo "Checking out dotfiles..."
+if ! dotfiles checkout 2>/tmp/dotfiles-checkout-err; then
+    # A fresh install ships skeleton files (.zshrc, .bashrc, ...) that collide
+    # with tracked ones. Move them aside rather than losing them, unless the
+    # caller opted out.
+    mapfile -t conflicts < <(grep -oP '^\s+\K\S+' /tmp/dotfiles-checkout-err || true)
+
+    if [[ ${#conflicts[@]} -eq 0 ]]; then
+        echo "Checkout failed for a reason other than existing files:" >&2
+        cat /tmp/dotfiles-checkout-err >&2
+        exit 1
+    fi
+
+    if [[ -n "${DOTFILES_NO_BACKUP:-}" ]]; then
+        echo "Checkout blocked by ${#conflicts[@]} existing file(s), and DOTFILES_NO_BACKUP is set." >&2
+        printf '  %s\n' "${conflicts[@]}" >&2
+        exit 1
+    fi
+
+    echo "  ${#conflicts[@]} existing file(s) in the way. Moving each to <name>.bak:"
+    for f in "${conflicts[@]}"; do
+        if [[ -e "$HOME/$f" ]]; then
+            mkdir -p "$(dirname "$HOME/$f.bak")"
+            mv -v "$HOME/$f" "$HOME/$f.bak"
+        fi
+    done
+
+    echo "  Retrying checkout..."
+    dotfiles checkout || { echo "Checkout still failing:" >&2; cat /tmp/dotfiles-checkout-err >&2; exit 1; }
+fi
+
+echo ""
+echo "Dotfiles checked out."
+echo ""
+echo "Next steps:"
+echo "  1. Open a new shell (sources .zshenv and .zshrc)"
+echo "  2. Run: ~/.local/bin/dotfiles-setup"
+echo "     (installs packages, paru, zsh login shell, group memberships)"
+echo "  3. Complete the manual steps in ~/.local/share/dotfiles/README.md"
+echo "     — ~/.zshenv.secrets, SSH keys, Kanidm login, Claude Code auth"
+echo ""
+echo "Optional: once ~/.ssh keys are restored, switch the remote to SSH:"
+echo "  git --git-dir=\$HOME/.dotfiles --work-tree=\$HOME remote set-url origin git@github.com:$DOTFILES_REPO.git"
