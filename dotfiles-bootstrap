@@ -118,6 +118,25 @@ dotfiles() { /usr/bin/git --git-dir="$DOTFILES_DIR/" --work-tree="$HOME" "$@"; }
 
 dotfiles config --local status.showUntrackedFiles no
 
+# `git clone --bare` deliberately creates no remote-tracking refs and no fetch
+# refspec ("neither remote-tracking branches nor the related configuration
+# variables are created"). Without them `dotfiles status` prints a bare
+# `## main` forever — never ahead/behind — `dotfiles branch -vv` cannot render
+# the upstream, and `origin/main` fails to resolve at all. Pushes still work,
+# which is what makes it a trap: the repo is silently blind to the remote.
+#
+# --replace-all keeps this idempotent on the "already exists" path above,
+# rather than appending a duplicate refspec on every re-run.
+dotfiles config --local --replace-all remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'
+
+if dotfiles fetch --quiet origin; then
+    _branch="$(dotfiles symbolic-ref --short HEAD 2>/dev/null || echo main)"
+    dotfiles branch --quiet --set-upstream-to="origin/$_branch" "$_branch" >/dev/null 2>&1 \
+        || echo "  !! could not set upstream for '$_branch' — set it on first push" >&2
+else
+    echo "  !! fetch failed — 'dotfiles status' will not report ahead/behind" >&2
+fi
+
 echo ""
 echo "Checking out dotfiles..."
 if ! dotfiles checkout 2>/tmp/dotfiles-checkout-err; then
